@@ -227,10 +227,19 @@ def train_room_localizer(model, optimizer, data_train_set, data_valid_set, var_b
         num_training_steps=var_epochs * len(var_train_loader),
         min_lr_ratio=preset["nn"]["scheduler"]["min_lr_ratio"])
     #
+    ## stabilisation (see preset["hwild"]): clip the step, and optionally keep a weight EMA that is
+    ## used when it scores better on the validation split than the best raw checkpoint
+    var_grad_clip = float(preset["hwild"].get("grad_clip", 0.0) or 0.0)
+    var_ema_decay = float(preset["hwild"].get("ema_decay", 0.0) or 0.0)
+    var_ema_model = copy.deepcopy(model).eval() if var_ema_decay > 0 else None
+    if var_ema_model is not None:
+        for var_ema_p in var_ema_model.parameters():
+            var_ema_p.requires_grad_(False)
+    #
     var_history = {var_key: [] for var_key in (
         "epoch", "train_loss", "valid_loss", "valid_error_m", "valid_error_m_smoothed", "learning_rate")}
     var_best_score, var_best_weight, var_epoch_saved, var_counter = np.inf, None, 0, 0
-    var_ema_error, var_ema_decay = None, 0.3
+    var_ema_error, var_ema_decay_metric = None, 0.3
     #
     for var_epoch in range(var_epochs):
         var_time = time.time()
@@ -242,8 +251,16 @@ def train_room_localizer(model, optimizer, data_train_set, data_valid_set, var_b
             var_loss = F.smooth_l1_loss(model(var_x), var_xy)
             optimizer.zero_grad()
             var_loss.backward()
+            if var_grad_clip > 0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), var_grad_clip)
             optimizer.step()
             var_scheduler.step()
+            if var_ema_model is not None:
+                with torch.no_grad():
+                    for var_ema_p, var_p in zip(var_ema_model.parameters(), model.parameters()):
+                        var_ema_p.mul_(var_ema_decay).add_(var_p, alpha=1.0 - var_ema_decay)
+                    for var_ema_b, var_b in zip(var_ema_model.buffers(), model.buffers()):
+                        var_ema_b.copy_(var_b)
             var_loss_sum += float(var_loss.detach())
             var_batches += 1
         var_train_loss = var_loss_sum / max(1, var_batches)
@@ -257,7 +274,8 @@ def train_room_localizer(model, optimizer, data_train_set, data_valid_set, var_b
         var_span = var_span_bank[var_valid_batch[2]].numpy()
         var_metrics = localization_metrics(var_pred_xy, var_valid_xy.cpu().numpy(), var_span)
         var_ema_error = (var_metrics["mean_error_m"] if var_ema_error is None
-                         else var_ema_decay * var_metrics["mean_error_m"] + (1 - var_ema_decay) * var_ema_error)
+                         else var_ema_decay_metric * var_metrics["mean_error_m"]
+                         + (1 - var_ema_decay_metric) * var_ema_error)
         #
         wandb.log({"epoch": var_epoch, "train_loss": var_train_loss, "valid_loss": var_valid_loss,
                    "valid_error_m": var_metrics["mean_error_m"],
@@ -285,6 +303,18 @@ def train_room_localizer(model, optimizer, data_train_set, data_valid_set, var_b
             print(f"Early stopping triggered at epoch {var_epoch}")
             break
     #
+    ## the weight EMA is a different point in weight space than the best raw epoch's weights; keep
+    ## whichever scores better on the validation split
+    if var_ema_model is not None and var_best_weight is not None:
+        var_ema_model.eval()
+        with torch.no_grad():
+            var_pred_ema = var_ema_model(var_valid_x).cpu().numpy()
+        var_ema_metrics = localization_metrics(var_pred_ema, var_valid_xy.cpu().numpy(), var_span)
+        print(f"Weight-EMA validation error {var_ema_metrics['mean_error_m']:.4f} m "
+              f"(best raw smoothed {var_best_score:.4f} m)")
+        if var_ema_metrics["mean_error_m"] < var_best_score:
+            var_best_weight = copy.deepcopy(var_ema_model.state_dict())
+            var_best_score = var_ema_metrics["mean_error_m"]
     if var_best_weight is None:
         var_best_weight = copy.deepcopy(model.state_dict())
     print(f"Epoch that the model was saved {var_epoch_saved} - best smoothed error {var_best_score:.4f} m")
@@ -584,6 +614,8 @@ def train_student_localizer(model, teacher, optimizer, data_train_set, data_vali
         num_training_steps=var_epochs * len(var_train_loader),
         min_lr_ratio=preset["nn"]["scheduler"]["min_lr_ratio"])
     #
+    var_grad_clip = float(preset["hwild"].get("grad_clip", 0.0) or 0.0)
+    #
     var_history = {var_key: [] for var_key in ("epoch", "train_loss", "valid_loss", "supervised_loss",
                                                "kd_loss", "valid_error_m", "valid_error_m_smoothed")}
     var_best_score, var_best_weight, var_epoch_saved, var_counter = np.inf, None, 0, 0
@@ -605,6 +637,8 @@ def train_student_localizer(model, teacher, optimizer, data_train_set, data_vali
             var_loss = var_sup + var_kd_weight * var_kd
             optimizer.zero_grad()
             var_loss.backward()
+            if var_grad_clip > 0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), var_grad_clip)
             optimizer.step()
             var_scheduler.step()
             var_loss_sum += float(var_loss.detach())
@@ -806,6 +840,8 @@ def run_few_shot_localization(hwild_sets_by_room, wimans_sets_by_room, var_few_s
     ## last repeat's query predictions per room, kept for the prediction figures, as in
     ## run_localization_cross_domain
     var_env_last_xy = {}
+    #const predictors 
+    var_const_train_baseline = var_teacher_y.mean(axis=0)
     var_const_baseline = var_w_y[var_few_idx].mean(axis=0)
     for var_r in range(var_repeat):
         print(f"\n--- student repeat {var_r} ---")
@@ -842,6 +878,13 @@ def run_few_shot_localization(hwild_sets_by_room, wimans_sets_by_room, var_few_s
             var_student_metrics["const_rmse_m"] = var_const_metrics["rmse_m"]
             var_student_metrics["const_median_error_m"] = var_const_metrics["median_error_m"]
             var_student_metrics["const_occupancy_accuracy"] = var_const_metrics["occupancy_accuracy"]
+            var_const_train_metrics = localization_metrics(
+                np.tile(var_const_train_baseline, (len(var_q_y), 1)), var_q_y, var_span)
+            var_student_metrics["const_train_mean_error_m"] = var_const_train_metrics["mean_error_m"]
+            var_student_metrics["const_train_rmse_m"] = var_const_train_metrics["rmse_m"]
+            var_student_metrics["const_train_median_error_m"] = var_const_train_metrics["median_error_m"]
+            var_student_metrics["const_train_occupancy_accuracy"] = \
+                var_const_train_metrics["occupancy_accuracy"]
             var_student_query_metrics.setdefault(var_room, []).append(var_student_metrics)
             var_teacher_query_metrics.setdefault(var_room, []).append(
                 localization_metrics(var_teacher_xy, var_q_y, var_span))
@@ -856,7 +899,8 @@ def run_few_shot_localization(hwild_sets_by_room, wimans_sets_by_room, var_few_s
             print(f"  [{var_room}] query {len(var_sel)} frames | student {var_student_metrics['mean_error_m']:.4f} m "
                   f"| teacher {var_teacher_query_metrics[var_room][-1]['mean_error_m']:.4f} m "
                   f"| OccAcc {var_student_metrics['occupancy_accuracy']:.4f} "
-                  f"| const {var_student_metrics['const_mean_error_m']:.4f} m")
+                  f"| const(train) {var_student_metrics['const_train_mean_error_m']:.4f} m "
+                  f"| const(support) {var_student_metrics['const_mean_error_m']:.4f} m")
         wandb.finish()
         if var_r != var_repeat - 1:
             del var_student, var_student_opt
@@ -885,6 +929,8 @@ def run_few_shot_localization(hwild_sets_by_room, wimans_sets_by_room, var_few_s
         for var_name in ("mean_error_m", "rmse_m", "median_error_m", "occupancy_accuracy"):
             var_env_result[f"avg_const_{var_name}"] = float(
                 np.mean([var_rep[f"const_{var_name}"] for var_rep in var_student_list]))
+            var_env_result[f"avg_const_train_{var_name}"] = float(
+                np.mean([var_rep[f"const_train_{var_name}"] for var_rep in var_student_list]))
         results[var_room] = var_env_result
         var_true_xy, var_pred_xy = var_env_last_xy[var_room]
         visualize_location_position_scatter(
@@ -893,6 +939,9 @@ def run_few_shot_localization(hwild_sets_by_room, wimans_sets_by_room, var_few_s
             var_room, os.path.join(save_path, var_room), var_bounds,
             var_const_pos=positions_to_meters(np.asarray(var_const_baseline)[None, :], var_bounds),
             var_const_label="constant (mean support position)",
+            var_const_train_pos=positions_to_meters(np.asarray(var_const_train_baseline)[None, :],
+                                                    var_bounds),
+            var_const_train_label="constant (mean training position)",
             var_prior_pos=positions_to_meters(var_w_y[var_few_idx], var_bounds),
             var_prior_label="support pool prior (the frames the student saw)")
         ## collected for the single all-rooms per-sample figure drawn after the loop
@@ -938,6 +987,11 @@ def format_few_shot_result(var_few_shot_ratio, var_kd_weight, results):
             f"{var_env_result[f'se_teacher_{var_name}']:.4f} m (SE)"
             for var_name, var_label in var_metric_labels)
         var_lines.append(f"  Teacher   {var_teacher}  (H-WILD teacher, no WiMANS fine-tuning)")
+        var_const_train = " | ".join(
+            f"{var_label} {var_env_result[f'avg_const_train_{var_name}']:.4f} m"
+            for var_name, var_label in var_metric_labels)
+        var_lines.append(f"  Constant  {var_const_train}  (mean training position; the baseline "
+                         f"run_localization_cross_domain reports)")
         var_const = " | ".join(
             f"{var_label} {var_env_result[f'avg_const_{var_name}']:.4f} m"
             for var_name, var_label in var_metric_labels)
